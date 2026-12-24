@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Arena AI Monitor
 // @namespace    https://github.com/Creative36711/ai-monitor
-// @version      1.1.0
-// @description  Лёгкий мониторинг завершения работы ИИ на arena.ai: зацикленный сигнал таймера на устройстве и громкий пуш на телефон через ntfy.sh.
+// @version      1.2.0
+// @description  Лёгкий мониторинг завершения работы ИИ на arena.ai: зацикленный сигнал таймера с настройкой громкости на устройстве и громкий пуш на телефон через ntfy.sh.
 // @author       Creative36711
 // @homepageURL  https://github.com/Creative36711/ai-monitor
 // @supportURL   https://github.com/Creative36711/ai-monitor/issues
@@ -32,7 +32,7 @@
 
   // ─── Конфигурация ────────────────────────────────────────────────────────────
   const SCRIPT_VERSION =
-    (typeof GM_info !== "undefined" && GM_info && GM_info.script && GM_info.script.version) || "1.1.0";
+    (typeof GM_info !== "undefined" && GM_info && GM_info.script && GM_info.script.version) || "1.2.0";
   const WIDGET_ID = "ai-monitor-widget";
   const NTFY_BASE = "https://ntfy.sh";
   const DEFAULT_NTFY_TOPIC = "arena-creative36711";
@@ -54,6 +54,7 @@
     collapsed: "aim-collapsed",
     ntfyTopic: "aim-ntfy-topic",
     soundEnabled: "aim-sound-enabled",
+    soundVolume: "aim-sound-volume",
     pushEnabled: "aim-push-enabled",
     customSoundUrl: "aim-custom-sound-url",
   };
@@ -577,13 +578,14 @@
   // Завершение работы ИИ — не одиночный «динь», а зацикленный сигнал таймера:
   // он крутится в loop, пока пользователь сам не выключит его (кнопка 🔕
   // в виджете, снятие галочки «Звук на ПК» или новый запуск мониторинга).
-  function createSoundPlayer(getCustomUrl) {
+  function createSoundPlayer(getCustomUrl, getVolume) {
     let audioCtx = null;
     let primedAudio = null;
     let primedSrc = "";
     let alarmAudio = null;
     let alarmTimer = null;
     let alarmNodes = null;
+    let alarmMaster = null;
     let alarmActive = false;
     let alarmVia = "";
     // Цикл встроенного сигнала (см. tools/gen-alarm-mp3.py):
@@ -605,6 +607,37 @@
     function currentSrc() {
       const custom = typeof getCustomUrl === "function" ? String(getCustomUrl() || "").trim() : "";
       return custom || EMBEDDED_SOUND_DATA_URI;
+    }
+
+    // Текущая громкость 0..1 из настройки «Громкость звука» (по умолчанию 100%).
+    function currentVolume() {
+      try {
+        const v = typeof getVolume === "function" ? Number(getVolume()) : 1;
+        if (!Number.isFinite(v)) return 1;
+        return Math.min(1, Math.max(0, v));
+      } catch {
+        return 1;
+      }
+    }
+
+    // Мгновенно применяет новую громкость к уже крутящемуся сигналу.
+    function setVolume(v) {
+      const n = Number(v);
+      const val = Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : currentVolume();
+      if (alarmAudio) {
+        try {
+          alarmAudio.volume = val;
+        } catch {
+          /* ignore */
+        }
+      }
+      if (alarmMaster) {
+        try {
+          alarmMaster.gain.value = val;
+        } catch {
+          /* ignore */
+        }
+      }
     }
 
     // Вызывается внутри клика пользователя («Старт» или «Тест звука»),
@@ -634,7 +667,7 @@
           const el = new Audio(currentSrc());
           primedAudio = el;
           primedSrc = currentSrc();
-          el.volume = 1;
+          el.volume = currentVolume();
           el.preload = "auto";
           el.muted = true;
           const p = el.play();
@@ -688,6 +721,14 @@
         alarmNodes.clear();
         alarmNodes = null;
       }
+      if (alarmMaster) {
+        try {
+          alarmMaster.disconnect();
+        } catch {
+          /* ignore */
+        }
+        alarmMaster = null;
+      }
     }
 
     function scheduleWebAudioAlarmCycle() {
@@ -705,7 +746,7 @@
           gain.gain.linearRampToValueAtTime(0.5, at + 0.006);
           gain.gain.setValueAtTime(0.5, at + 0.268);
           gain.gain.linearRampToValueAtTime(0.0001, at + 0.28);
-          gain.connect(ctx.destination);
+          gain.connect(alarmMaster || ctx.destination);
           for (const m of partials) {
             const osc = ctx.createOscillator();
             osc.type = "sine";
@@ -732,7 +773,19 @@
       if (!ctx) return false;
       const begin = () => {
         if (!alarmActive || alarmVia !== "webaudio") return;
-        if (!scheduleWebAudioAlarmCycle()) return;
+        // Общий gain-узел: громкость меняется на лету через setVolume()
+        alarmMaster = ctx.createGain();
+        alarmMaster.gain.value = currentVolume();
+        alarmMaster.connect(ctx.destination);
+        if (!scheduleWebAudioAlarmCycle()) {
+          try {
+            alarmMaster.disconnect();
+          } catch {
+            /* ignore */
+          }
+          alarmMaster = null;
+          return;
+        }
         alarmTimer = setInterval(() => {
           if (!alarmActive || alarmVia !== "webaudio") {
             stopWebAudioAlarm();
@@ -762,7 +815,7 @@
             /* ignore */
           }
           audio.loop = true;
-          audio.volume = 1;
+          audio.volume = currentVolume();
           audio.muted = false;
           audio.onerror = () => {
             // Файл не воспроизвёлся — пробуем Web Audio-цикл.
@@ -816,7 +869,7 @@
       return alarmActive;
     }
 
-    return { unlock, startAlarm, stopAlarm, isAlarmActive };
+    return { unlock, startAlarm, stopAlarm, isAlarmActive, setVolume };
   }
 
   // ─── Громкий пуш на телефон через ntfy.sh ───────────────────────────────────
@@ -1647,6 +1700,16 @@
     .field input[type="text"]:focus {
       border-color: #38bdf8;
     }
+    .field label b {
+      color: #f3f4f6;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .field input[type="range"] {
+      width: 100%;
+      accent-color: #22c55e;
+      cursor: pointer;
+    }
     .checks {
       display: flex;
       align-items: center;
@@ -1755,6 +1818,10 @@
               <label><input type="checkbox" id="chkSound" /> Звук на ПК</label>
               <label><input type="checkbox" id="chkPush" /> Пуш ntfy</label>
             </div>
+            <div class="field">
+              <label for="rngVolume">Громкость звука <b id="volVal">100%</b></label>
+              <input type="range" id="rngVolume" min="0" max="100" step="1" aria-label="Громкость звука в процентах" />
+            </div>
             <button class="test-push" id="btnTestPush">📲 Тест пуша на телефон</button>
           </div>
         </div>
@@ -1778,6 +1845,8 @@
     const inpTopic = el("inpTopic");
     const chkSound = el("chkSound");
     const chkPush = el("chkPush");
+    const rngVolume = el("rngVolume");
+    const volVal = el("volVal");
     const btnTestPush = el("btnTestPush");
 
     let collapsed = Boolean(config.getCollapsed());
@@ -1785,9 +1854,13 @@
     let liveStatusOverride = "";
     let liveStatusTone = "";
 
+    let volumePct = config.getSoundVolume();
+
     inpTopic.value = config.getTopic();
     chkSound.checked = config.getSoundEnabled();
     chkPush.checked = config.getPushEnabled();
+    rngVolume.value = String(volumePct);
+    volVal.textContent = `${volumePct}%`;
 
     function paintCollapse() {
       card.classList.toggle("collapsed", collapsed);
@@ -1946,6 +2019,14 @@
       config.setPushEnabled(chkPush.checked);
     });
 
+    rngVolume.addEventListener("input", () => {
+      volumePct = Math.min(100, Math.max(0, Math.round(Number(rngVolume.value) || 0)));
+      volVal.textContent = `${volumePct}%`;
+      config.setSoundVolume(volumePct);
+      // Громкость применяется сразу — даже пока сигнал уже крутится
+      if (typeof sound.setVolume === "function") sound.setVolume(volumePct / 100);
+    });
+
     btnTestPush.addEventListener("click", async () => {
       btnTestPush.disabled = true;
       setNotice("Отправляю тестовый пуш…", "");
@@ -1981,12 +2062,20 @@
       setTopic: (v) => storeSet(STORAGE_KEYS.ntfyTopic, normalizeNtfyTopic(v) || DEFAULT_NTFY_TOPIC),
       getSoundEnabled: () => Boolean(storeGet(STORAGE_KEYS.soundEnabled, true)),
       setSoundEnabled: (v) => storeSet(STORAGE_KEYS.soundEnabled, Boolean(v)),
+      getSoundVolume: () => {
+        const v = Number(storeGet(STORAGE_KEYS.soundVolume, 100));
+        return Number.isFinite(v) ? Math.min(100, Math.max(0, Math.round(v))) : 100;
+      },
+      setSoundVolume: (v) => {
+        const n = Math.round(Number(v));
+        storeSet(STORAGE_KEYS.soundVolume, Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 100);
+      },
       getPushEnabled: () => Boolean(storeGet(STORAGE_KEYS.pushEnabled, true)),
       setPushEnabled: (v) => storeSet(STORAGE_KEYS.pushEnabled, Boolean(v)),
       getCustomSoundUrl: () => String(storeGet(STORAGE_KEYS.customSoundUrl, "") || ""),
     };
 
-    const sound = createSoundPlayer(() => config.getCustomSoundUrl());
+    const sound = createSoundPlayer(() => config.getCustomSoundUrl(), () => config.getSoundVolume() / 100);
     let widget = null;
 
     const handleAlert = async ({ content, clickUrl }) => {

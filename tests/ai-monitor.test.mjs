@@ -299,7 +299,13 @@ test("sound player loops the timer alarm until explicitly stopped", async () => 
   sandbox.Audio = FakeAudio;
   try {
     const player = AIM.createSoundPlayer(() => "");
-    assert.deepEqual(Object.keys(player).sort(), ["isAlarmActive", "startAlarm", "stopAlarm", "unlock"]);
+    assert.deepEqual(Object.keys(player).sort(), [
+      "isAlarmActive",
+      "setVolume",
+      "startAlarm",
+      "stopAlarm",
+      "unlock",
+    ]);
     assert.equal(player.isAlarmActive(), false);
 
     const started = await player.startAlarm();
@@ -351,6 +357,74 @@ test("alarm reports failure cleanly when playback is blocked and no Web Audio ex
   } finally {
     delete sandbox.Audio;
   }
+});
+
+test("alarm volume follows the configured percentage and clamps to 0..1", async () => {
+  const instances = [];
+  class FakeAudio {
+    constructor(src) {
+      this.src = String(src);
+      this.volume = 1;
+      this.loop = false;
+      this.paused = true;
+      instances.push(this);
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+    pause() {
+      this.paused = true;
+    }
+  }
+  sandbox.Audio = FakeAudio;
+  try {
+    let volumeCfg = 1; // доля 0..1, как отдаёт boot() из getSoundVolume()/100
+    const player = AIM.createSoundPlayer(() => "", () => volumeCfg);
+
+    await player.startAlarm();
+    assert.equal(instances[0].volume, 1, "default volume is 100%");
+
+    // Ползунок в настройках меняет громкость уже крутящегося сигнала
+    volumeCfg = 0.35;
+    player.setVolume(0.35);
+    assert.equal(instances[0].volume, 0.35);
+
+    // Следующий сигнал стартует с текущей громкости из конфига
+    await player.startAlarm();
+    assert.equal(instances[1].volume, 0.35);
+
+    // Значения вне диапазона зажимаются к 0..1
+    player.setVolume(2);
+    assert.equal(instances[1].volume, 1);
+    player.setVolume(-1);
+    assert.equal(instances[1].volume, 0);
+
+    // Без getVolume() по умолчанию 100%
+    const plain = AIM.createSoundPlayer(() => "");
+    await plain.startAlarm();
+    assert.equal(instances[2].volume, 1);
+    plain.stopAlarm();
+    player.stopAlarm();
+  } finally {
+    delete sandbox.Audio;
+  }
+});
+
+test("settings expose a volume slider persisted and applied to the sound player", () => {
+  // Хранилище и конфиг
+  assert.match(scriptSource, /soundVolume: "aim-sound-volume"/);
+  assert.match(scriptSource, /getSoundVolume/);
+  assert.match(scriptSource, /setSoundVolume/);
+  // Ползунок с процентами в настройках виджета
+  assert.match(scriptSource, /type="range"/);
+  assert.match(scriptSource, /id="volVal"/);
+  assert.match(scriptSource, /\$\{volumePct\}%/);
+  // Значение уходит в плеер и применяется к крутящемуся сигналу
+  assert.match(scriptSource, /sound\.setVolume\(volumePct \/ 100\)/);
+  assert.match(scriptSource, /function setVolume\(v\)/);
+  // boot прокидывает громкость из конфига в плеер
+  assert.match(scriptSource, /createSoundPlayer\(\(\) => config\.getCustomSoundUrl\(\), \(\) => config\.getSoundVolume\(\) \/ 100\)/);
 });
 
 test("alert path starts the looping alarm and the widget can turn it off", () => {
