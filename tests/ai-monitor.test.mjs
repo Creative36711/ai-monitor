@@ -267,12 +267,104 @@ test("script contains no automatic message sending or composer automation", () =
   assert.doesNotMatch(scriptSource, /ensureComposer|writePrompt|deliverPrompt|autoSend/);
 });
 
-test("embedded npm chime audio is a valid non-empty MP3 data URI", () => {
+test("embedded timer-alarm audio is a valid non-empty MP3 data URI", () => {
   assert.ok(AIM.EMBEDDED_SOUND_DATA_URI.startsWith("data:audio/mpeg;base64,"));
   const b64 = AIM.EMBEDDED_SOUND_DATA_URI.slice("data:audio/mpeg;base64,".length);
   const buf = Buffer.from(b64, "base64");
   assert.ok(buf.length > 8000, `expected >8KB MP3, got ${buf.length}`);
   assert.equal(buf.subarray(0, 4).toString("ascii"), "ID3\x04");
+});
+
+// ─── Звук: зацикленный сигнал «таймера» ───────────────────────────────────────
+test("sound player loops the timer alarm until explicitly stopped", async () => {
+  const instances = [];
+  class FakeAudio {
+    constructor(src) {
+      this.src = String(src);
+      this.loop = false;
+      this.muted = false;
+      this.volume = 1;
+      this.currentTime = 0;
+      this.paused = true;
+      instances.push(this);
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+    pause() {
+      this.paused = true;
+    }
+  }
+  sandbox.Audio = FakeAudio;
+  try {
+    const player = AIM.createSoundPlayer(() => "");
+    assert.deepEqual(Object.keys(player).sort(), ["isAlarmActive", "startAlarm", "stopAlarm", "unlock"]);
+    assert.equal(player.isAlarmActive(), false);
+
+    const started = await player.startAlarm();
+    assert.equal(started.ok, true);
+    assert.equal(started.via, "audio");
+    assert.equal(player.isAlarmActive(), true);
+    const first = instances[0];
+    assert.ok(first.src.startsWith("data:audio/mpeg;base64,"), "must loop the embedded MP3");
+    assert.equal(first.loop, true, "alarm must be a looping audio element");
+    assert.equal(first.paused, false);
+
+    // Повторный старт не плодит параллельные сигналы: старый гасится
+    const restarted = await player.startAlarm();
+    assert.equal(restarted.ok, true);
+    assert.equal(first.paused, true, "previous alarm instance must be stopped");
+    const second = instances[1];
+    assert.equal(second.loop, true);
+    assert.equal(second.paused, false);
+    assert.equal(player.isAlarmActive(), true);
+
+    player.stopAlarm();
+    assert.equal(player.isAlarmActive(), false);
+    assert.equal(second.paused, true, "stopAlarm must pause the ringing audio");
+    assert.equal(second.loop, false);
+
+    // Ничего не активно — повторный stopAlarm безопасен
+    player.stopAlarm();
+    assert.equal(player.isAlarmActive(), false);
+  } finally {
+    delete sandbox.Audio;
+  }
+});
+
+test("alarm reports failure cleanly when playback is blocked and no Web Audio exists", async () => {
+  class BlockedAudio {
+    constructor() {}
+    play() {
+      return Promise.reject(new Error("NotAllowedError"));
+    }
+    pause() {}
+  }
+  sandbox.Audio = BlockedAudio;
+  try {
+    const player = AIM.createSoundPlayer(() => "");
+    const res = await player.startAlarm();
+    assert.equal(res.ok, false);
+    assert.equal(res.via, "none");
+    assert.equal(player.isAlarmActive(), false, "failed alarm must not look active");
+  } finally {
+    delete sandbox.Audio;
+  }
+});
+
+test("alert path starts the looping alarm and the widget can turn it off", () => {
+  // Завершение работы ИИ запускает зацикленный сигнал, а не одиночный звук
+  assert.match(scriptSource, /config\.getSoundEnabled\(\) \? sound\.startAlarm\(\)/);
+  assert.match(scriptSource, /audio\.loop = true/);
+  // Виджет: кнопка-тумблер и выключение крутящегося сигнала
+  assert.match(scriptSource, /id="btnSoundTest"/);
+  assert.match(scriptSource, /sound\.stopAlarm\(\)/);
+  assert.match(scriptSource, /isAlarmActive/);
+  // Свежий запуск мониторинга гасит сигнал прошлого завершения
+  assert.match(scriptSource, /if \(typeof sound\.stopAlarm === "function"\) sound\.stopAlarm\(\);/);
+  // Одиночный (незацикленный) путь проигрывания больше не используется
+  assert.doesNotMatch(scriptSource, /await sound\.play\(\)/);
 });
 
 // ─── 2. ntfy.sh громкий пуш ───────────────────────────────────────────────────
@@ -437,9 +529,10 @@ function makeControlledEngine(env, overrides = {}) {
   const events = [];
   const fakeSound = {
     unlock: () => events.push("unlock"),
-    play: async () => {
-      events.push("play");
-      return { ok: true };
+    stopAlarm: () => events.push("stopAlarm"),
+    startAlarm: async () => {
+      events.push("startAlarm");
+      return { ok: true, via: "audio" };
     },
   };
   const cfg = {
@@ -478,7 +571,8 @@ test("workflow: user sends message -> clicks Start -> agent works -> finishes wi
   assert.equal(engine.getState().active, false);
 
   engine.start();
-  assert.deepEqual(events, ["unlock"]);
+  // Свежий запуск: гасим возможный крутящийся сигнал и прогреваем аудио в клике
+  assert.deepEqual(events, ["stopAlarm", "unlock"]);
   assert.equal(engine.getState().active, true);
   assert.equal(engine.getState().phase, "waiting");
 
